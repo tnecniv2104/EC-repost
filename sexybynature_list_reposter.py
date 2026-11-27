@@ -5,13 +5,6 @@ from datetime import datetime, timedelta, timezone
 
 from atproto import Client, models
 
-# ============================================================
-# SEXYBYNATURE - LIST REPOSTER
-# Original media posts only
-# Lookback: 90 minutes
-# Repost -> wait 2 seconds -> Like
-# ============================================================
-
 HANDLE = "sexybynature.bsky.social"
 PASSWORD = os.getenv("SBN_PASSWORD")
 
@@ -29,20 +22,20 @@ def log(message):
     print(f"[SexyByNature List Reposter] {message}", flush=True)
 
 
+def post_date(post):
+    created = getattr(post.record, "created_at", None)
+
+    if not created:
+        created = post.indexed_at
+
+    return datetime.fromisoformat(
+        created.replace("Z", "+00:00")
+    )
+
+
 def is_recent(post, cutoff):
-    record = post.record
-    created_at = getattr(record, "created_at", None)
-
-    if not created_at:
-        created_at = post.indexed_at
-
     try:
-        timestamp = datetime.fromisoformat(
-            created_at.replace("Z", "+00:00")
-        )
-
-        return timestamp >= cutoff
-
+        return post_date(post) >= cutoff
     except (ValueError, AttributeError):
         return False
 
@@ -50,27 +43,22 @@ def is_recent(post, cutoff):
 def is_original_media(feed_item):
     post = feed_item.post
 
-    # Exclude reposts appearing in the list feed.
     if getattr(feed_item, "reason", None):
         return False
 
     record = post.record
 
-    # Exclude replies.
     if getattr(record, "reply", None):
         return False
 
     embed = getattr(post, "embed", None)
 
-    # Accept direct image embeds.
     if isinstance(embed, models.AppBskyEmbedImages.View):
         return bool(embed.images)
 
-    # Accept direct video embeds.
     if isinstance(embed, models.AppBskyEmbedVideo.View):
         return True
 
-    # Exclude quotes, external links and text-only posts.
     return False
 
 
@@ -99,23 +87,35 @@ def get_candidates(client):
         reached_cutoff = False
 
         for feed_item in response.feed:
-            post = feed_item.post
-
-            if not is_recent(post, cutoff):
+            if not is_recent(feed_item.post, cutoff):
                 reached_cutoff = True
                 continue
 
             if is_original_media(feed_item):
                 candidates.append(feed_item)
 
-        # Stop once older posts have been reached.
         if reached_cutoff or not response.cursor:
             break
 
         cursor = response.cursor
 
+    # IMPORTANT: oldest first, newest last.
+    candidates.sort(
+        key=lambda item: post_date(item.post)
+    )
+
     log(f"Scanned {pages} list-feed pages.")
-    log(f"Eligible original media posts: {len(candidates)}")
+    log(f"Eligible media posts: {len(candidates)}")
+
+    if candidates:
+        log(
+            f"First: oldest post "
+            f"{post_date(candidates[0].post).isoformat()}"
+        )
+        log(
+            f"Last: newest post "
+            f"{post_date(candidates[-1].post).isoformat()}"
+        )
 
     return candidates
 
@@ -137,37 +137,37 @@ def process_post(client, feed_item):
         getattr(viewer, "like", None)
     )
 
-    log(f"Processing post from @{author}")
+    log(
+        f"Processing @{author} - "
+        f"{post_date(post).isoformat()}"
+    )
 
     if not already_reposted:
         client.repost(uri, cid)
-
         log("Repost successful.")
 
-        # Exactly 2 seconds between repost and like.
         time.sleep(DELAY_REPOST_TO_LIKE)
 
     else:
-        log("Already reposted. Skipping duplicate repost.")
+        log("Already reposted.")
 
     if not already_liked:
         client.like(uri, cid)
         log("Like successful.")
 
     else:
-        log("Already liked. Skipping duplicate like.")
+        log("Already liked.")
 
 
 def main():
     if not PASSWORD:
-        raise RuntimeError("Missing GitHub Secret SBN_PASSWORD.")
+        raise RuntimeError("Missing SBN_PASSWORD.")
 
     client = Client()
     client.login(HANDLE, PASSWORD)
 
     log(f"Logged in as {HANDLE}.")
     log(f"Lookback: {LOOKBACK_MINUTES} minutes.")
-    log(f"List: {LIST_URI}")
 
     candidates = get_candidates(client)
 
@@ -175,14 +175,15 @@ def main():
         log("No eligible media posts found.")
         return
 
-    reposted = 0
-    liked = 0
+    processed = 0
     errors = 0
 
-    for feed_item in candidates:
+    for index, feed_item in enumerate(candidates, 1):
+        log(f"POST {index}/{len(candidates)}")
+
         try:
             process_post(client, feed_item)
-            reposted += 1
+            processed += 1
 
         except Exception as exc:
             errors += 1
@@ -190,7 +191,7 @@ def main():
 
     log("================================")
     log("SEXYBYNATURE LIST REPOSTER DONE")
-    log(f"Processed: {reposted}")
+    log(f"Processed: {processed}")
     log(f"Errors: {errors}")
     log("================================")
 
