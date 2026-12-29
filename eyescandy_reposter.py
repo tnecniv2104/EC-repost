@@ -1,3 +1,4 @@
+
 import os
 import json
 import time
@@ -5,29 +6,29 @@ import random
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
-from atproto import Client, models
+from atproto import Client
 
 
 # ============================================================
-# EYESCANDY TOTAL REPOSTER - SINGLE RUN
+# EYESCANDY TOTAL REPOSTER
 #
-# Normal repost sources:
+# Normal sources:
 #   - RedFoxOfficial
-#   - Repost Always (max 5 posts per author per run)
+#   - Repost Always (max 5 per author)
 #   - Hashtag #eyescandy
 #   - Promo Random
 #   - Promo Last
 #
-# Reboost:
-#   - Only the latest 3 own original media posts
+# Own Posts:
+#   - Latest 3 original photo/video posts
 #   - Oldest to newest
+#   - Remove existing repost, then repost again
 #
 # State:
-#   - normal_reposts: only successful normal reposts
-#   - promo_random_used: promo random reuse history
-#   - likes: successful/already-existing likes
+#   - normal_reposts
+#   - promo_random_used
+#   - likes
 # ============================================================
-
 
 USERNAME = "eyescandy.bsky.social"
 PASSWORD = os.getenv("EYESCANDY_PASSWORD")
@@ -35,10 +36,8 @@ STATE_FILE = os.getenv("STATE_FILE", "eyescandy_state.json")
 
 MAX_ACTIONS = 100
 
-# This limit applies ONLY to Repost Always.
 REPOST_ALWAYS_MAX_PER_USER = 5
 
-# Keep the existing EyesCandy lookback windows, except Repost Always.
 NORMAL_LOOKBACK_HOURS = 10
 REPOST_ALWAYS_LOOKBACK_HOURS = 6
 
@@ -75,7 +74,7 @@ HASHTAG_BLACKLIST_LIST = (
     "sp54ouue6fp2dlvn2cux54ka/lists/3mnianivya72q"
 )
 
-HASHTAGS = ["#eyescandy", "", ""]
+HASHTAGS = ["#eyescandy"]
 
 
 # ============================================================
@@ -109,10 +108,8 @@ def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-
         if not isinstance(data, dict):
             data = {}
-
     except (FileNotFoundError, json.JSONDecodeError):
         data = {}
 
@@ -120,22 +117,17 @@ def load_state():
         if not isinstance(data.get(key), dict):
             data[key] = {}
 
-    # Remove obsolete state sections from older versions.
-    # These are no longer used because only own posts are reboosted.
     data.pop("repost_always_reboosted", None)
     data.pop("multibooster_seen", None)
     data.pop("own_reboosted", None)
     data.pop("own_last_new_uri", None)
     data.pop("promo_last_used", None)
 
-    # Keep promo_random_used compatible with both older flat maps
-    # and nested maps. The current version writes a flat URI->time map.
     promo_used = data.get("promo_random_used", {})
     if promo_used and all(isinstance(v, dict) for v in promo_used.values()):
         flattened = {}
         for actor_posts in promo_used.values():
-            for uri, timestamp in actor_posts.items():
-                flattened[uri] = timestamp
+            flattened.update(actor_posts)
         data["promo_random_used"] = flattened
 
     return data
@@ -302,13 +294,11 @@ def author_feed(actor, limit=100, label="AUTHOR"):
             "limit": min(100, limit),
         })
 
-        posts = [
+        return [
             item.post
             for item in res.feed
             if not is_repost_feed_item(item)
         ]
-
-        return posts
 
     except Exception as e:
         print(f"[{label}] author feed error for {actor}: {e}")
@@ -344,7 +334,6 @@ def like_after_action(post, label):
 
 # ============================================================
 # NORMAL REPOST
-# Only a successful repost is written to normal_reposts.
 # ============================================================
 
 def repost(post, label, do_like=True):
@@ -362,7 +351,6 @@ def repost(post, label, do_like=True):
         client.repost(uri, post.cid)
         actions += 1
 
-        # Register only after the API confirms success.
         state["normal_reposts"][uri] = now_utc().isoformat()
         save_state()
 
@@ -375,14 +363,18 @@ def repost(post, label, do_like=True):
         return True
 
     except Exception as e:
-        # Failed or duplicate reposts are not added to normal_reposts.
         print(f"REPOST ERROR [{label}]: {e}")
         return False
 
 
 # ============================================================
-# REBOOST
-# Used ONLY for own original media posts.
+# OWN POSTS
+# DMPhotos method:
+# - Get own author feed
+# - Skip reposts, replies and non-media posts
+# - Select latest 3
+# - Process oldest to newest
+# - Remove existing repost before reposting
 # ============================================================
 
 def reboost_own_post(post):
@@ -398,30 +390,77 @@ def reboost_own_post(post):
 
         if res.posts:
             viewer = res.posts[0].viewer
-            repost_uri = (
+            existing_repost = (
                 getattr(viewer, "repost", None)
                 if viewer else None
             )
 
-            if repost_uri:
-                client.delete_repost(repost_uri)
+            if existing_repost:
+                client.delete_repost(existing_repost)
                 time.sleep(SLEEP_SECONDS)
 
         client.repost(uri, post.cid)
         actions += 1
 
-        print("[OWN POSTS] reboost successful")
+        print("[OWN POSTS] repost successful")
         time.sleep(SLEEP_SECONDS)
         return True
 
     except Exception as e:
-        print(f"[OWN POSTS] reboost error: {e}")
+        print(f"[OWN POSTS] repost error: {e}")
         return False
+
+
+def process_own_posts():
+    print("[OWN POSTS] collecting")
+
+    own_did = client.me.did
+
+    try:
+        result = client.get_author_feed(actor=own_did, limit=100)
+    except Exception as e:
+        print(f"[OWN POSTS] feed error: {e}")
+        return
+
+    own_posts = []
+    seen = set()
+
+    for item in result.feed:
+        if is_repost_feed_item(item):
+            continue
+
+        post = item.post
+
+        if post.uri in seen:
+            continue
+
+        if post.author.did != own_did:
+            continue
+
+        if not suitable(post):
+            continue
+
+        seen.add(post.uri)
+        own_posts.append(post)
+
+        if len(own_posts) >= OWN_REBOOST_COUNT:
+            break
+
+    # Author feed is newest first. Process oldest first.
+    own_posts.reverse()
+
+    print(f"[OWN POSTS] selected: {len(own_posts)}")
+
+    for post in own_posts:
+        if actions >= MAX_ACTIONS:
+            print("[OWN POSTS] MAX_ACTIONS reached")
+            break
+
+        reboost_own_post(post)
 
 
 # ============================================================
 # REDFOX
-# Normal reposts, no reboost.
 # ============================================================
 
 def collect_redfox():
@@ -453,7 +492,6 @@ def collect_redfox():
 
 # ============================================================
 # REPOST ALWAYS
-# Normal reposts, max 5 per author per run, 6-hour lookback.
 # ============================================================
 
 def collect_repost_always():
@@ -474,7 +512,6 @@ def collect_repost_always():
 
 # ============================================================
 # HASHTAGS
-# Normal reposts, no reboost.
 # ============================================================
 
 def search_hashtag(tag, limit=100):
@@ -527,7 +564,6 @@ def collect_hashtags():
 
 # ============================================================
 # PROMO LAST
-# Normal reposts, no reboost and no per-author limit.
 # ============================================================
 
 def collect_promo_last():
@@ -555,8 +591,6 @@ def collect_promo_last():
 
 # ============================================================
 # PROMO RANDOM
-# Normal reposts, no reboost and no per-author limit.
-# Reuse history is retained for 24 hours.
 # ============================================================
 
 def collect_promo_random():
@@ -604,71 +638,6 @@ def collect_promo_random():
 
 
 # ============================================================
-# OWN POSTS
-# Latest 3 original photo/video posts, oldest to newest.
-# These are the ONLY posts that get reboosted.
-# ============================================================
-
-def process_own_posts():
-    print("[OWN POSTS] collecting")
-
-    own_did = client.me.did
-
-    try:
-        result = client.get_author_feed(actor=own_did, limit=100)
-    except Exception as e:
-        print(f"[OWN POSTS] feed error: {e}")
-        return
-
-    own_posts = []
-
-    for item in result.feed:
-        post = item.post
-        record = post.record
-
-        if getattr(item, "reason", None) is not None:
-            continue
-
-        if post.author.did != own_did:
-            continue
-
-        if not isinstance(record, models.AppBskyFeedPost.Record):
-            continue
-
-        if getattr(record, "reply", None) is not None:
-            continue
-
-        embed = getattr(record, "embed", None)
-
-        if isinstance(embed, (
-            models.AppBskyEmbedRecord.Main,
-            models.AppBskyEmbedRecordWithMedia.Main,
-        )):
-            continue
-
-        if not isinstance(embed, (
-            models.AppBskyEmbedImages.Main,
-            models.AppBskyEmbedVideo.Main,
-        )):
-            continue
-
-        own_posts.append(post)
-
-        if len(own_posts) >= OWN_REBOOST_COUNT:
-            break
-
-    own_posts.reverse()
-
-    print(f"[OWN POSTS] selected: {len(own_posts)}")
-
-    for post in own_posts:
-        if actions >= MAX_ACTIONS:
-            break
-
-        reboost_own_post(post)
-
-
-# ============================================================
 # MAIN
 # ============================================================
 
@@ -686,7 +655,6 @@ print("EYESCANDY TOTAL REPOSTER")
 print(f"TIME: {now_utc().isoformat()}")
 print("=" * 58)
 
-# Collect all normal sources.
 normal_candidates = []
 normal_candidates.extend(collect_redfox())
 normal_candidates.extend(collect_repost_always())
@@ -694,7 +662,6 @@ normal_candidates.extend(collect_hashtags())
 normal_candidates.extend(collect_promo_random())
 normal_candidates.extend(collect_promo_last())
 
-# Deduplicate by post URI. Keep the first source label.
 unique = {}
 
 for post, label in normal_candidates:
@@ -707,7 +674,6 @@ ordered = sorted(
 
 print(f"[NORMAL] unique candidates: {len(ordered)}")
 
-# Apply the 5-per-author limit ONLY to Repost Always.
 repost_always_per_author = defaultdict(int)
 
 successful = 0
@@ -748,11 +714,10 @@ print(
     f"{skipped_repost_always_limit}"
 )
 
-# Own posts are handled separately and are the only reboosts.
 process_own_posts()
 
 save_state()
 
 print("=" * 58)
-print(f"DONE: {actions} repost/reboost actions")
+print(f"DONE: {actions} repost actions")
 print("=" * 58)
