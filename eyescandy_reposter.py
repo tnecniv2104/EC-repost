@@ -716,4 +716,40 @@ for p, label in ordered:
     if actions >= MAX_ACTIONS:
         break
 
-    if per_author[p.author.did] >= MAX
+    if per_author[p.author.did] >= MAX_PER_USER:
+        continue
+
+    if repost(p, label, do_like=True):
+        per_author[p.author.did] += 1
+
+
+# ------------------------------------------------------------
+# ONE-TIME +8H REPOST ALWAYS REFRESH
+# ------------------------------------------------------------
+
+process_repost_always_reboost(ra_cache)
+
+
+# ------------------------------------------------------------
+# RUN-SPECIFIC BOOSTERS
+# ------------------------------------------------------------
+
+if RUN_MODE == "RUN_1":
+    if MULTIBOOSTER_LIST:
+        process_multibooster()
+    else:
+        print("[MULTIBOOSTER] overgeslagen: geen lijst-URL ingesteld")
+    process_promo_random()
+else:
+    process_promo_last()
+
+
+# ------------------------------------------------------------
+# OWN POSTS ALWAYS LAST
+# ------------------------------------------------------------
+
+process_own_posts()
+
+
+save_state(state)
+print(f"DONE: {actions} repost/reboost
