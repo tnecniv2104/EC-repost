@@ -752,4 +752,4 @@ process_own_posts()
 
 
 save_state(state)
-print(f"DONE: {actions} repost/reboost
+print(f"DONE: {actions} repost/reboost actions")
