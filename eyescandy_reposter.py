@@ -1,4 +1,3 @@
-
 import os
 import json
 import time
@@ -6,7 +5,7 @@ import random
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
-from atproto import Client
+from atproto import Client, models
 
 
 # ============================================================
@@ -369,12 +368,7 @@ def repost(post, label, do_like=True):
 
 # ============================================================
 # OWN POSTS
-# DMPhotos method:
-# - Get own author feed
-# - Skip reposts, replies and non-media posts
-# - Select latest 3
-# - Process oldest to newest
-# - Remove existing repost before reposting
+# Original working author-feed method
 # ============================================================
 
 def reboost_own_post(post):
@@ -383,73 +377,107 @@ def reboost_own_post(post):
     if actions >= MAX_ACTIONS:
         return False
 
-    uri = post.uri
+    uri, cid = post.uri, post.cid
 
     try:
-        res = client.app.bsky.feed.get_posts({"uris": [uri]})
+        try:
+            res = client.app.bsky.feed.get_posts({"uris": [uri]})
 
-        if res.posts:
-            viewer = res.posts[0].viewer
-            existing_repost = (
-                getattr(viewer, "repost", None)
-                if viewer else None
-            )
+            if res.posts:
+                viewer = res.posts[0].viewer
+                repost_uri = (
+                    getattr(viewer, "repost", None)
+                    if viewer else None
+                )
 
-            if existing_repost:
-                client.delete_repost(existing_repost)
-                time.sleep(SLEEP_SECONDS)
+                if repost_uri:
+                    client.delete_repost(uri)
+                    time.sleep(SLEEP_SECONDS)
 
-        client.repost(uri, post.cid)
+        except Exception as e:
+            print(f"UNREPOST NOTE [Own Posts] {uri}: {e}")
+
+        client.repost(uri, cid)
         actions += 1
 
-        print("[OWN POSTS] repost successful")
+        print(f"REBOOST [Own Posts] {uri}")
         time.sleep(SLEEP_SECONDS)
         return True
 
     except Exception as e:
-        print(f"[OWN POSTS] repost error: {e}")
+        print(f"REBOOST ERROR [Own Posts] {uri}: {e}")
         return False
 
 
 def process_own_posts():
-    print("[OWN POSTS] collecting")
+    """Reboost the newest 3 own original media posts."""
+    print("[OWN POSTS] ophalen via eigen author feed...")
 
     own_did = client.me.did
 
     try:
         result = client.get_author_feed(actor=own_did, limit=100)
     except Exception as e:
-        print(f"[OWN POSTS] feed error: {e}")
+        print(f"OWN POSTS ERROR: {type(e).__name__}: {e}")
         return
 
     own_posts = []
-    seen = set()
 
     for item in result.feed:
-        if is_repost_feed_item(item):
-            continue
-
         post = item.post
+        record = post.record
 
-        if post.uri in seen:
+        # Ignore repost feed items completely.
+        if getattr(item, "reason", None) is not None:
             continue
 
+        # Must really be EyesCandy's own post.
         if post.author.did != own_did:
             continue
 
-        if not suitable(post):
+        if not isinstance(record, models.AppBskyFeedPost.Record):
             continue
 
-        seen.add(post.uri)
+        # Original standalone posts only.
+        if getattr(record, "reply", None) is not None:
+            continue
+
+        embed = getattr(record, "embed", None)
+
+        # No quotes / record-with-media.
+        if isinstance(
+            embed,
+            (
+                models.AppBskyEmbedRecord.Main,
+                models.AppBskyEmbedRecordWithMedia.Main,
+            ),
+        ):
+            continue
+
+        # Direct image/video posts only.
+        if not isinstance(
+            embed,
+            (
+                models.AppBskyEmbedImages.Main,
+                models.AppBskyEmbedVideo.Main,
+            ),
+        ):
+            continue
+
         own_posts.append(post)
 
         if len(own_posts) >= OWN_REBOOST_COUNT:
             break
 
-    # Author feed is newest first. Process oldest first.
-    own_posts.reverse()
+    print(f"[OWN POSTS] {len(own_posts)} eigen originele mediapost(s) gevonden")
 
-    print(f"[OWN POSTS] selected: {len(own_posts)}")
+    if not own_posts:
+        print("OWN POSTS SKIP: geen eigen originele mediapost gevonden")
+        return
+
+    # Oldest first, newest last.
+    own_posts.reverse()
+    print("[OWN POSTS] reboost laatste 3 oud -> nieuw; state wordt genegeerd")
 
     for post in own_posts:
         if actions >= MAX_ACTIONS:
