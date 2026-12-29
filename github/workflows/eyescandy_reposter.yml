@@ -1,0 +1,53 @@
+name: EyesCandy Total Reposter
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: eyescandy-state
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  repost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install atproto
+
+      - name: Run EyesCandy reposter
+        env:
+          EYESCANDY_PASSWORD: ${{ secrets.EYESCANDY_PASSWORD }}
+          STATE_FILE: eyescandy_state.json
+        run: python eyescandy_reposter.py
+
+      - name: Save state file
+        if: always()
+        run: |
+          if [ -f eyescandy_state.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add eyescandy_state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Update EyesCandy repost state"
+              git push
+            else
+              echo "No state changes"
+            fi
+          else
+            echo "State file not found; nothing to save"
+          fi
